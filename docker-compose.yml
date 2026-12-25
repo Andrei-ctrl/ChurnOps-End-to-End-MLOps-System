@@ -1,9 +1,92 @@
-version: "3.9"
-
 services:
+  train:
+    build:
+      context: .
+      dockerfile: Dockerfile.train
+    command: ["python", "-m", "src.training.train"]
+    environment:
+      RETRAIN_COOLDOWN_HOURS: ${RETRAIN_COOLDOWN_HOURS:-24}
+    volumes:
+      - ./data:/app/data
+      - model-artifacts:/app/artifacts
+      - mlflow-runs:/app/mlruns
+    restart: "no"
+
   api:
     build:
       context: .
       dockerfile: Dockerfile.api
     ports:
       - "8000:8000"
+    environment:
+      RETRAIN_DATA_PATH: ${RETRAIN_DATA_PATH:-/app/data/feedback/labeled.csv}
+    volumes:
+      - ./data:/app/data
+      - model-artifacts:/app/artifacts
+      - inference-logs:/app/logs
+    depends_on:
+      train:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.15.1
+    command:
+      - mlflow
+      - server
+      - --backend-store-uri
+      - /mlflow
+      - --default-artifact-root
+      - /mlflow/artifacts
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow-runs:/mlflow
+    restart: unless-stopped
+
+  monitor:
+    build:
+      context: .
+      dockerfile: Dockerfile.train
+    environment:
+      RETRAIN_DATA_PATH: ${RETRAIN_DATA_PATH:-/app/data/feedback/labeled.csv}
+      RETRAIN_COOLDOWN_HOURS: ${RETRAIN_COOLDOWN_HOURS:-24}
+      DRIFT_CHECK_INTERVAL_SECONDS: ${DRIFT_CHECK_INTERVAL_SECONDS:-300}
+    command:
+      - sh
+      - -c
+      - >-
+        while true; do
+          python -m src.monitoring.drift_check || true;
+          sleep "$$DRIFT_CHECK_INTERVAL_SECONDS";
+        done
+    volumes:
+      - ./data:/app/data
+      - model-artifacts:/app/artifacts
+      - inference-logs:/app/logs
+      - drift-reports:/app/reports
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  model-artifacts:
+  inference-logs:
+  drift-reports:
+  mlflow-runs:

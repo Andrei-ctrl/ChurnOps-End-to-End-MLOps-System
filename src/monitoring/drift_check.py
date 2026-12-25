@@ -1,12 +1,14 @@
+import ast
 import json
-from pathlib import Path
+import os
 import subprocess
-import pandas as pd
-from evidently.report import Report
-from evidently.metric_preset import DataDriftPreset
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from pathlib import Path
 
+import pandas as pd
+from evidently.metric_preset import DataDriftPreset
+from evidently.report import Report
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -14,19 +16,27 @@ DATA_PATH = PROJECT_ROOT / "data" / "raw" / "churn-bigml-80.csv"
 LOG_PATH = PROJECT_ROOT / "logs" / "api.log"
 REPORTS_DIR = PROJECT_ROOT / "reports" / "drift"
 STATE_PATH = PROJECT_ROOT / "artifacts" / "retrain_state.json"
-COOLDOWN_HOURS = 0  # 0h cooldown retraining for debugging
+COOLDOWN_HOURS = float(os.getenv("RETRAIN_COOLDOWN_HOURS", "24"))
 
 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-import ast
-
 def load_inference_data():
     records = []
 
+    if not Path(LOG_PATH).exists():
+        return pd.DataFrame(records)
+
     with open(LOG_PATH, encoding="utf-8") as f:
         for line in f:
-            obj = json.loads(line)
+            line = line.strip()
+            if not line:
+                continue
+
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
 
             # Loguru stores the message as a string
             msg = obj.get("record", {}).get("message")
@@ -36,13 +46,19 @@ def load_inference_data():
             # message is a string representation of a dict
             try:
                 payload = ast.literal_eval(msg)
-            except Exception:
-                continue
+            except (ValueError, SyntaxError):
+                try:
+                    payload = json.loads(msg)
+                except (TypeError, json.JSONDecodeError):
+                    continue
 
-            if payload.get("event") == "prediction":
-                records.append(payload["features"])
+            if isinstance(payload, dict) and payload.get("event") == "prediction":
+                features = payload.get("features")
+                if isinstance(features, dict):
+                    records.append(features)
 
     return pd.DataFrame(records)
+
 
 def should_retrain(drift_report: dict, threshold: float = 0.3) -> bool:
     metrics = drift_report.get("metrics", [])
@@ -68,6 +84,7 @@ def should_retrain(drift_report: dict, threshold: float = 0.3) -> bool:
 
     return share >= threshold
 
+
 def can_retrain() -> bool:
     now = datetime.now(timezone.utc)
 
@@ -76,15 +93,17 @@ def can_retrain() -> bool:
         return True
 
     try:
-        with open(STATE_PATH) as f:
+        with open(STATE_PATH, encoding="utf-8") as f:
             content = f.read().strip()
             if not content:
                 return True  # empty file → allow retraining
             state = json.loads(content)
-    except (json.JSONDecodeError, OSError):
+        last_retrain = datetime.fromisoformat(state["last_retrain"])
+    except (json.JSONDecodeError, OSError, KeyError, TypeError, ValueError):
         return True  # corrupted file → allow retraining
 
-    last_retrain = datetime.fromisoformat(state["last_retrain"])
+    if last_retrain.tzinfo is None:
+        last_retrain = last_retrain.replace(tzinfo=timezone.utc)
 
     elapsed = (now - last_retrain).total_seconds() / 3600
     if elapsed < COOLDOWN_HOURS:
@@ -95,25 +114,32 @@ def can_retrain() -> bool:
 
 
 def update_retrain_state():
-    with open(STATE_PATH, "w") as f:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
         json.dump(
             {"last_retrain": datetime.now(timezone.utc).isoformat()},
             f,
             indent=2,
         )
 
-def trigger_retraining():
+
+def trigger_retraining() -> int:
+    """Run the guarded retraining subprocess and return its exit code.
+
+    Exit codes from the guard: 0 = candidate promoted, 1 = candidate rejected,
+    2 = retraining could not run (for example no labeled feedback data).
+    """
     print("Triggering automatic retraining...")
-    subprocess.run(
+    result = subprocess.run(
         [
             sys.executable,
             "-m",
             "src.training.retrain_with_guard",
         ],
         cwd=PROJECT_ROOT,
-        check=True,
+        check=False,
     )
-
+    return result.returncode
 
 
 def main():
@@ -137,7 +163,7 @@ def main():
 
     drift_json = report.as_dict()
 
-    with open(REPORTS_DIR / "drift_summary.json", "w") as f:
+    with open(REPORTS_DIR / "drift_summary.json", "w", encoding="utf-8") as f:
         json.dump(drift_json, f, indent=2)
 
     output_path = REPORTS_DIR / "drift_report.html"
@@ -148,8 +174,25 @@ def main():
     if should_retrain(drift_json):
         if can_retrain():
             print("Drift threshold exceeded — retraining triggered.")
-            trigger_retraining()
-            update_retrain_state()
+            return_code = trigger_retraining()
+            if return_code == 0:
+                print("Retraining accepted and production model updated.")
+                update_retrain_state()
+            elif return_code == 1:
+                print(
+                    "Retraining candidate rejected; production model was not changed."
+                )
+                update_retrain_state()
+            elif return_code == 2:
+                print(
+                    "Retraining skipped: no usable labeled feedback data. "
+                    "Production model and cooldown state were not changed."
+                )
+            else:
+                print(
+                    f"Retraining failed with exit code {return_code}; "
+                    "production model was not changed."
+                )
         else:
             print("Drift detected but cooldown prevents retraining.")
     else:

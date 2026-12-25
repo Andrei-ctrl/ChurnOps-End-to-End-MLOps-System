@@ -16,6 +16,9 @@ artifacts/
 logs/
 reports/
 
+# Locally collected feedback data
+data/feedback/labeled.csv
+
 # OS
 .DS_Store
 Thumbs.db
